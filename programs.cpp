@@ -1,247 +1,1407 @@
-#include <SPI.h>
+// Tôi đề xuất sử dụng sơ đồ sau cho toàn bộ dự án:
+// Thiết bị	GPIO ESP32
+// DHT11 DATA	4
+// MQ2 AO	34
+// Cảm biến lửa DO	12
+// Buzzer	13
+// LED cổng vào	16
+// LED cổng ra	17
+// HC-SR04 vào TRIG	25
+// HC-SR04 vào ECHO	33
+// HC-SR04 ra TRIG	32
+// HC-SR04 ra ECHO	35
+// RC522 SDA/SS	5
+// RC522 RST	2
+// RC522 SCK	18
+// RC522 MISO	19
+// RC522 MOSI	23
+// Servo vào	26
+// Servo ra	27
+// OLED SDA	21
+// OLED SCL	22
+
+#include <WiFi.h>
+#include <PubSubClient.h>
 #include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+#include <SPI.h>
+#include <Preferences.h>
+
+#include <DHT.h>
+#include <MFRC522.h>
 #include <ESP32Servo.h>
 
-// --- CHÂN KẾT NỐI ---
-#define SS_PIN    5   // GPIO 5 (SDA của RC522)
-#define RST_PIN   4   // GPIO 4 (RST của RC522)
-#define SERVO_PIN 13  // GPIO 13
-#define MQ2_PIN   34  // GPIO 34
-#define FLAME_PIN 35  // GPIO 35
-#define LED_RED   25  // GPIO 25
-#define LED_GREEN 26  // GPIO 26
-#define BUZZER    27  // GPIO 27
-#define BTN_PIN   32  // GPIO 32
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
-LiquidCrystal_I2C lcd(0x27, 16, 2);
-Servo barrierServo;
+// ==================================================
+// 1. WIFI
+// ==================================================
 
-// Mã thẻ hợp lệ (4 byte)
-byte validUID[4] = {0xDE, 0xAD, 0xBE, 0xEF};
-byte readUID[4];
+const char* WIFI_SSID = "Smart_Parking";
+const char* WIFI_PASSWORD = "88888888";
 
-bool gateOpen = false;
-unsigned long gateOpenTime = 0;
-const unsigned long GATE_DELAY = 3000;
+const char* MQTT_SERVER = "192.168.137.1";
+// const char* MQTT_SERVER = "192.16.32.102"; wf p302
+const int MQTT_PORT = 1883;
 
-// --- DRIVER RC522 THUẦN (KHÔNG CẦN THƯ VIỆN NGOÀI) ---
-void rc522Write(byte reg, byte val) {
-  digitalWrite(SS_PIN, LOW);
-  SPI.transfer((reg << 1) & 0x7E);
-  SPI.transfer(val);
-  digitalWrite(SS_PIN, HIGH);
+// ==================================================
+// 2. MQTT TOPICS
+// ==================================================
+
+const char* TOPIC_TELEMETRY = "smartparking/telemetry";
+const char* TOPIC_STATUS = "smartparking/status";
+const char* TOPIC_EVENT = "smartparking/event";
+const char* TOPIC_ALERT = "smartparking/alert";
+
+// ==================================================
+// 3. GPIO
+// ==================================================
+
+#define DHT_PIN 4
+#define DHT_TYPE DHT11
+
+#define MQ2_PIN 34
+#define FLAME_PIN 12
+#define GAS_THRESHOLD 2000
+
+#define BUZZER_PIN 13
+
+#define ENTRY_LED 16
+#define EXIT_LED 17
+
+#define ENTRY_TRIG 25
+#define ENTRY_ECHO 33
+
+#define EXIT_TRIG 32
+#define EXIT_ECHO 35
+
+#define RFID_SS 5
+#define RFID_RST 2
+
+#define RFID_SCK 18
+#define RFID_MISO 19
+#define RFID_MOSI 23
+
+#define ENTRY_SERVO_PIN 26
+#define EXIT_SERVO_PIN 27
+
+#define OLED_SDA 21
+#define OLED_SCL 22
+
+// ==================================================
+// 4. PARKING CONFIG
+// ==================================================
+
+const int PARKING_CAPACITY = 10;
+
+const float VEHICLE_DISTANCE = 5.0;
+
+const int BARRIER_CLOSED = 0;
+const int BARRIER_OPEN = 90;
+
+const unsigned long PASSAGE_CLEAR_TIME = 1000;
+const unsigned long GATE_TIMEOUT = 30000;
+
+// ==================================================
+// 5. OBJECTS
+// ==================================================
+
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+MFRC522 rfid(RFID_SS, RFID_RST);
+
+Servo entryServo;
+Servo exitServo;
+
+Preferences preferences;
+
+Adafruit_SSD1306 display(
+  128,
+  64,
+  &Wire,
+  -1
+);
+
+bool oledReady = false;
+
+// ==================================================
+// 6. SENSOR DATA
+// ==================================================
+
+float temperature = NAN;
+float humidity = NAN;
+
+int gasValue = 0;
+
+float entryDistance = -1;
+float exitDistance = -1;
+
+bool gasAlert = false;
+bool flameAlert = false;
+
+// ==================================================
+// 7. PARKING DATA
+// ==================================================
+
+int occupiedCount = 0;
+
+String validCards[] = {
+  "F587C705",
+"6A9A4A01"
+};
+
+const int TOTAL_VALID_CARDS =
+  sizeof(validCards) / sizeof(validCards[0]);
+
+String activeCards[10];
+
+int activeCardCount = 0;
+
+// ==================================================
+// 8. GATE STATE
+// ==================================================
+
+enum GateType {
+  NO_GATE,
+  ENTRY_GATE,
+  EXIT_GATE
+};
+
+struct GateState {
+
+  bool isOpen = false;
+
+  unsigned long openedAt = 0;
+
+  unsigned long clearSince = 0;
+
+  bool waitingForPassage = false;
+
+  bool hasSeenVehicle = false;
+
+  String currentUID = "";
+};
+
+GateState entryState;
+GateState exitState;
+
+GateType currentGate = NO_GATE;
+
+// ==================================================
+// 9. TIMERS
+// ==================================================
+
+unsigned long sensorTimer = 0;
+unsigned long ultrasonicTimer = 0;
+unsigned long mqttTimer = 0;
+unsigned long displayTimer = 0;
+unsigned long wifiTimer = 0;
+unsigned long mqttReconnectTimer = 0;
+unsigned long rfidTimer = 0;
+
+const unsigned long SENSOR_INTERVAL = 2000;
+const unsigned long ULTRASONIC_INTERVAL = 150;
+const unsigned long MQTT_INTERVAL = 2000;
+const unsigned long DISPLAY_INTERVAL = 500;
+
+// ==================================================
+// 10. HELPER
+// ==================================================
+
+bool vehicleDetected(float distance) {
+
+  return (
+    distance >= 2 &&
+    distance <= VEHICLE_DISTANCE
+  );
 }
 
-byte rc522Read(byte reg) {
-  digitalWrite(SS_PIN, LOW);
-  SPI.transfer(((reg << 1) & 0x7E) | 0x80);
-  byte val = SPI.transfer(0x00);
-  digitalWrite(SS_PIN, HIGH);
-  return val;
+bool alarmDetected() {
+  return gasAlert || flameAlert;
 }
 
-void rc522Init() {
-  pinMode(SS_PIN, OUTPUT);
-  pinMode(RST_PIN, OUTPUT);
-  digitalWrite(SS_PIN, HIGH);
-  digitalWrite(RST_PIN, HIGH);
-  rc522Write(0x01, 0x0F); // SoftReset
-  delay(50);
-  rc522Write(0x2A, 0x8D); // TModeReg
-  rc522Write(0x2B, 0x3E); // TPrescalerReg
-  rc522Write(0x2D, 30);   // TReloadRegL
-  rc522Write(0x2C, 0);    // TReloadRegH
-  rc522Write(0x15, 0x40); // TxASKReg
-  rc522Write(0x11, 0x3D); // ModeReg
-  rc522Write(0x14, rc522Read(0x14) | 0x03); // AntennaOn
-}
+String getUID() {
 
-bool rc522Communicate(byte command, byte *sendData, byte sendLen, byte *backData, byte *backLen) {
-  byte irqEn = (command == 0x0C) ? 0x77 : 0x00;
-  byte waitIRq = (command == 0x0C) ? 0x30 : 0x00;
+  String uid = "";
 
-  rc522Write(0x02, irqEn | 0x80);
-  rc522Write(0x04, rc522Read(0x04) & ~0x80);
-  rc522Write(0x0A, rc522Read(0x0A) | 0x80);
-  rc522Write(0x01, 0x00);
+  for (byte i = 0; i < rfid.uid.size; i++) {
 
-  for (byte i = 0; i < sendLen; i++) rc522Write(0x09, sendData[i]);
-  rc522Write(0x01, command);
-  if (command == 0x0C) rc522Write(0x0D, rc522Read(0x0D) | 0x80);
-
-  unsigned int i = 2000;
-  byte n;
-  do {
-    n = rc522Read(0x04);
-    i--;
-  } while ((i != 0) && !(n & 0x01) && !(n & waitIRq));
-
-  rc522Write(0x0D, rc522Read(0x0D) & ~0x80);
-  if (i != 0 && !(rc522Read(0x06) & 0x1B)) {
-    if (command == 0x0C) {
-      n = rc522Read(0x0A);
-      byte lastBits = rc522Read(0x0C) & 0x07;
-      *backLen = lastBits ? (n - 1) * 8 + lastBits : n * 8;
-      if (n == 0) n = 1;
-      if (n > 16) n = 16;
-      for (byte j = 0; j < n; j++) backData[j] = rc522Read(0x09);
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
     }
-    return true;
+
+    uid += String(
+      rfid.uid.uidByte[i],
+      HEX
+    );
   }
+
+  uid.toUpperCase();
+
+  return uid;
+}
+
+// ==================================================
+// 11. BUZZER
+// ==================================================
+
+// Phat tieng bip cho buzzer chu dong
+void beepBuzzer(
+  int times,
+  int duration,
+  int interval
+) {
+
+  for (int i = 0; i < times; i++) {
+
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(duration);
+
+    digitalWrite(BUZZER_PIN, LOW);
+
+    if (i < times - 1) {
+      delay(interval);
+    }
+  }
+}
+
+// Xe vao: 2 tieng bip ngan
+void buzzerCarEntered() {
+  beepBuzzer(2, 150, 150);
+}
+
+// Xe ra: 1 tieng bip dai
+void buzzerCarExited() {
+  beepBuzzer(1, 500, 0);
+}
+
+// ==================================================
+// 12. RFID VALIDATION
+// ==================================================
+
+bool isValidCard(String uid) {
+
+  for (int i = 0; i < TOTAL_VALID_CARDS; i++) {
+
+    String card = validCards[i];
+    card.toUpperCase();
+
+    if (uid == card) {
+      return true;
+    }
+  }
+
   return false;
 }
 
-bool checkRFIDCard() {
-  byte buffer[18];
-  byte len;
-  rc522Write(0x0D, 0x07);
-  byte req[1] = {0x26}; // PICC_REQIDL
-  if (!rc522Communicate(0x0C, req, 1, buffer, &len) || len != 0x10) return false;
+bool isCardActive(String uid) {
 
-  rc522Write(0x0D, 0x00);
-  byte antiColl[2] = {0x93, 0x20};
-  if (!rc522Communicate(0x0C, antiColl, 2, buffer, &len)) return false;
+  for (int i = 0; i < activeCardCount; i++) {
 
-  for (byte i = 0; i < 4; i++) readUID[i] = buffer[i];
+    if (activeCards[i] == uid) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// ==================================================
+// 13. SAVE PARKING DATA
+// ==================================================
+
+void saveParkingData() {
+
+  preferences.putInt("occupied", occupiedCount);
+preferences.putInt("cardCount", activeCardCount);
+
+  for (int i = 0; i < 10; i++) {
+
+    String key = "card" + String(i);
+
+    if (i < activeCardCount) {
+
+      preferences.putString(
+        key.c_str(),
+        activeCards[i]
+      );
+
+    } else {
+
+      preferences.remove(
+        key.c_str()
+      );
+    }
+  }
+}
+
+void loadParkingData() {
+
+  activeCardCount = preferences.getInt(
+    "cardCount",
+    0
+  );
+
+  activeCardCount = constrain(
+    activeCardCount,
+    0,
+    PARKING_CAPACITY
+  );
+
+  for (int i = 0; i < activeCardCount; i++) {
+
+    String key = "card" + String(i);
+
+    activeCards[i] = preferences.getString(
+      key.c_str(),
+      ""
+    );
+  }
+
+  occupiedCount = activeCardCount;
+
+  Serial.print("Khoi phuc so xe: ");
+  Serial.println(occupiedCount);
+}
+
+// ==================================================
+// 14. ADD / REMOVE ACTIVE CARD
+// ==================================================
+
+bool addActiveCard(String uid) {
+
+  if (activeCardCount >= PARKING_CAPACITY) {
+    return false;
+  }
+
+  if (isCardActive(uid)) {
+    return false;
+  }
+
+  activeCards[activeCardCount] = uid;
+
+  activeCardCount++;
+
+  occupiedCount = activeCardCount;
+
+  saveParkingData();
+
   return true;
 }
 
-// --- CHƯƠNG TRÌNH CHÍNH ---
-void setup() {
-  Serial.begin(115200);
+bool removeActiveCard(String uid) {
 
-  pinMode(MQ2_PIN, INPUT);
-  pinMode(FLAME_PIN, INPUT);
-  pinMode(LED_RED, OUTPUT);
-  pinMode(LED_GREEN, OUTPUT);
-  pinMode(BUZZER, OUTPUT);
-  pinMode(BTN_PIN, INPUT_PULLUP);
+  int index = -1;
 
-  digitalWrite(LED_RED, HIGH);
-  digitalWrite(LED_GREEN, LOW);
-  digitalWrite(BUZZER, LOW);
+  for (int i = 0; i < activeCardCount; i++) {
 
-  Wire.begin(21, 22);
-  lcd.init();
-  lcd.backlight();
-  lcd.setCursor(0, 0);
-  lcd.print("HE THONG SAN SANG");
-  lcd.setCursor(0, 1);
-  lcd.print("MOI QUET THE...");
+    if (activeCards[i] == uid) {
+      index = i;
+      break;
+    }
+  }
 
-  SPI.begin();
-  rc522Init();
+  if (index == -1) {
+    return false;
+  }
 
-  barrierServo.attach(SERVO_PIN);
-  barrierServo.write(0);
+  for (int i = index; i < activeCardCount - 1; i++) {
+    activeCards[i] = activeCards[i + 1];
+  }
+
+  activeCardCount--;
+
+  occupiedCount = activeCardCount;
+
+  saveParkingData();
+
+  return true;
 }
 
-void loop() {
-  bool isGasDetected = (digitalRead(MQ2_PIN) == LOW);
-  bool isFlameDetected = (digitalRead(FLAME_PIN) == LOW);
+// ==================================================
+// 15. MQTT PUBLISH
+// ==================================================
 
-  if (isGasDetected || isFlameDetected) {
-    handleEmergency(isGasDetected, isFlameDetected);
+void publishJSON(
+  const char* topic,
+  const char* payload
+) {
+
+  if (!mqtt.connected()) {
     return;
   }
 
-  if (digitalRead(BTN_PIN) == LOW) {
-    delay(50);
-    if (digitalRead(BTN_PIN) == LOW) {
-      openGate("MO CONG THU CONG");
+  mqtt.publish(
+    topic,
+    payload,
+    false
+  );
+}
+
+void publishEvent(String event, String uid) {
+
+  char json[256];
+
+  snprintf(
+    json,
+    sizeof(json),
+    "{\"event\":\"%s\",\"uid\":\"%s\","
+    "\"occupied\":%d,\"available\":%d}",
+    event.c_str(),
+    uid.c_str(),
+    occupiedCount,
+    PARKING_CAPACITY - occupiedCount
+  );
+
+  publishJSON(TOPIC_EVENT, json);
+
+  Serial.println(json);
+}
+
+// ==================================================
+// 16. OPEN ENTRY GATE
+// ==================================================
+
+bool openEntryGate(String uid) {
+
+  if (entryState.isOpen || exitState.isOpen) {
+    return false;
+  }
+
+  if (alarmDetected()) {
+    return false;
+  }
+
+  if (occupiedCount >= PARKING_CAPACITY) {
+
+    Serial.println("BAI XE DA DAY!");
+
+    publishEvent("ENTRY_DENIED_FULL", uid);
+
+    return false;
+  }
+
+  entryServo.write(BARRIER_OPEN);
+
+  entryState.isOpen = true;
+  entryState.openedAt = millis();
+  entryState.clearSince = 0;
+  entryState.waitingForPassage = true;
+
+  // Cho xe di vao sau khi barie mo
+  entryState.hasSeenVehicle = false;
+
+  entryState.currentUID = uid;
+currentGate = ENTRY_GATE;
+
+  digitalWrite(ENTRY_LED, HIGH);
+
+  Serial.println("MO BARIE VAO");
+
+  publishEvent("ENTRY_GATE_OPEN", uid);
+
+  return true;
+}
+
+// ==================================================
+// 17. OPEN EXIT GATE
+// ==================================================
+
+bool openExitGate(String uid) {
+
+  if (entryState.isOpen || exitState.isOpen) {
+    return false;
+  }
+
+  if (alarmDetected()) {
+    return false;
+  }
+
+  if (occupiedCount <= 0) {
+
+    Serial.println("BAI XE DANG TRONG!");
+
+    publishEvent("EXIT_DENIED_EMPTY", uid);
+
+    return false;
+  }
+
+  exitServo.write(BARRIER_OPEN);
+
+  exitState.isOpen = true;
+  exitState.openedAt = millis();
+  exitState.clearSince = 0;
+  exitState.waitingForPassage = true;
+
+  // Cho xe di ra sau khi barie mo
+  exitState.hasSeenVehicle = false;
+
+  exitState.currentUID = uid;
+
+  currentGate = EXIT_GATE;
+
+  digitalWrite(EXIT_LED, HIGH);
+
+  Serial.println("MO BARIE RA");
+
+  publishEvent("EXIT_GATE_OPEN", uid);
+
+  return true;
+}
+
+// ==================================================
+// 18. CLOSE GATE
+// ==================================================
+
+void closeEntryGate() {
+
+  entryServo.write(BARRIER_CLOSED);
+
+  entryState.isOpen = false;
+  entryState.waitingForPassage = false;
+  entryState.hasSeenVehicle = false;
+  entryState.clearSince = 0;
+  entryState.currentUID = "";
+
+  currentGate = NO_GATE;
+
+  digitalWrite(ENTRY_LED, LOW);
+
+  Serial.println("DONG BARIE VAO");
+}
+
+void closeExitGate() {
+
+  exitServo.write(BARRIER_CLOSED);
+
+  exitState.isOpen = false;
+  exitState.waitingForPassage = false;
+  exitState.hasSeenVehicle = false;
+  exitState.clearSince = 0;
+  exitState.currentUID = "";
+
+  currentGate = NO_GATE;
+
+  digitalWrite(EXIT_LED, LOW);
+
+  Serial.println("DONG BARIE RA");
+}
+
+// ==================================================
+// 19. FINISH VEHICLE PASSAGE
+// ==================================================
+
+void finishEntryPassage() {
+
+  String uid = entryState.currentUID;
+
+  if (!addActiveCard(uid)) {
+
+    Serial.println("LOI CAP NHAT THE VAO");
+
+    closeEntryGate();
+
+    return;
+  }
+
+  Serial.print("XE VAO THANH CONG. So xe hien tai: ");
+  Serial.println(occupiedCount);
+
+  // BUZZER: 2 TIENG KHI XE VAO THANH CONG
+  buzzerCarEntered();
+
+  publishEvent("CAR_ENTERED", uid);
+
+  closeEntryGate();
+}
+
+void finishExitPassage() {
+
+  String uid = exitState.currentUID;
+
+  if (!removeActiveCard(uid)) {
+
+    Serial.println("LOI CAP NHAT THE RA");
+
+    closeExitGate();
+
+    return;
+  }
+
+  Serial.print("XE RA THANH CONG. So xe hien tai: ");
+  Serial.println(occupiedCount);
+
+  // BUZZER: 1 TIENG DAI KHI XE RA THANH CONG
+  buzzerCarExited();
+
+  publishEvent("CAR_EXITED", uid);
+
+  closeExitGate();
+}
+
+// ==================================================
+// 20. UPDATE GATE
+// ==================================================
+
+void updateGates() {
+
+  unsigned long now = millis();
+
+  // ENTRY GATE
+  if (entryState.isOpen) {
+
+    bool detected = vehicleDetected(entryDistance);
+
+    if (detected) {
+if (!entryState.hasSeenVehicle) {
+        Serial.println("CONG VAO: DA PHAT HIEN XE");
+      }
+
+      entryState.hasSeenVehicle = true;
+      entryState.clearSince = 0;
+    }
+
+    else if (entryState.hasSeenVehicle) {
+
+      if (entryState.clearSince == 0) {
+        entryState.clearSince = now;
+      }
+
+      if (now - entryState.clearSince >= PASSAGE_CLEAR_TIME) {
+        finishEntryPassage();
+      }
+    }
+
+    // Timeout neu khong phat hien xe
+    if (
+      entryState.isOpen &&
+      !entryState.hasSeenVehicle &&
+      now - entryState.openedAt >= GATE_TIMEOUT
+    ) {
+
+      Serial.println("CONG VAO TIMEOUT: KHONG CO XE");
+
+      publishEvent(
+        "ENTRY_TIMEOUT_NO_VEHICLE",
+        entryState.currentUID
+      );
+
+      closeEntryGate();
     }
   }
 
-  if (checkRFIDCard()) {
-    Serial.print("UID The: ");
-    bool isAuthorized = true;
-    for (byte i = 0; i < 4; i++) {
-      Serial.print(readUID[i] < 0x10 ? " 0" : " ");
-      Serial.print(readUID[i], HEX);
-      if (readUID[i] != validUID[i]) isAuthorized = false;
+  // EXIT GATE
+  if (exitState.isOpen) {
+
+    bool detected = vehicleDetected(exitDistance);
+
+    if (detected) {
+
+      if (!exitState.hasSeenVehicle) {
+        Serial.println("CONG RA: DA PHAT HIEN XE");
+      }
+
+      exitState.hasSeenVehicle = true;
+      exitState.clearSince = 0;
     }
-    Serial.println();
 
-    if (isAuthorized) {
-      openGate("THE HOP LE!");
-    } else {
-      denyAccess();
+    else if (exitState.hasSeenVehicle) {
+
+      if (exitState.clearSince == 0) {
+        exitState.clearSince = now;
+      }
+
+      if (now - exitState.clearSince >= PASSAGE_CLEAR_TIME) {
+        finishExitPassage();
+      }
     }
-    delay(500);
+
+    // Timeout neu khong phat hien xe
+    if (
+      exitState.isOpen &&
+      !exitState.hasSeenVehicle &&
+      now - exitState.openedAt >= GATE_TIMEOUT
+    ) {
+
+      Serial.println("CONG RA TIMEOUT: KHONG CO XE");
+
+      publishEvent(
+        "EXIT_TIMEOUT_NO_VEHICLE",
+        exitState.currentUID
+      );
+
+      closeExitGate();
+    }
+  }
+}
+
+// ==================================================
+// 21. RFID PROCESS
+// ==================================================
+
+void readRFID() {
+
+  if (entryState.isOpen || exitState.isOpen) {
+    return;
   }
 
-  if (gateOpen && (millis() - gateOpenTime >= GATE_DELAY)) {
-    closeGate();
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  rfidTimer = millis();
+
+  String uid = getUID();
+
+  Serial.println();
+  Serial.println("========================");
+  Serial.println("DA DOC THE RFID");
+  Serial.println("UID: " + uid);
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  if (!isValidCard(uid)) {
+
+    Serial.println("THE KHONG HOP LE");
+
+    publishEvent("RFID_INVALID", uid);
+
+    return;
+  }
+
+  // THE CHUA CO TRONG BAI: XE VAO
+  if (!isCardActive(uid)) {
+
+    Serial.println("XAC DINH: XE VAO BAI");
+
+    if (occupiedCount >= PARKING_CAPACITY) {
+
+      Serial.println("BAI XE DA DAY - TU CHOI VAO");
+
+      publishEvent("ENTRY_DENIED_FULL", uid);
+
+      return;
+    }
+
+    if (alarmDetected()) {
+
+      Serial.println("CANH BAO MOI TRUONG - KHONG MO BARIE");
+
+      publishEvent("ENTRY_DENIED_ENVIRONMENT_ALERT", uid);
+
+      return;
+    }
+
+    openEntryGate(uid);
+  }
+
+  // THE DA CO TRONG BAI: XE RA
+  else {
+
+    Serial.println("XAC DINH: XE RA KHOI BAI");
+
+    if (occupiedCount <= 0) {
+
+      Serial.println("BAI XE DANG TRONG");
+publishEvent("EXIT_DENIED_EMPTY", uid);
+
+      return;
+    }
+
+    if (alarmDetected()) {
+
+      Serial.println("CANH BAO MOI TRUONG - KHONG MO BARIE");
+
+      publishEvent("EXIT_DENIED_ENVIRONMENT_ALERT", uid);
+
+      return;
+    }
+
+    openExitGate(uid);
   }
 }
 
-void openGate(String reason) {
-  gateOpen = true;
-  gateOpenTime = millis();
-  digitalWrite(LED_RED, LOW);
-  digitalWrite(LED_GREEN, HIGH);
-  digitalWrite(BUZZER, HIGH);
-  delay(100);
-  digitalWrite(BUZZER, LOW);
+// ==================================================
+// 22. READ ENVIRONMENT SENSORS
+// ==================================================
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(reason);
-  lcd.setCursor(0, 1);
-  lcd.print("MO THANH CHAN...");
-  barrierServo.write(90);
-}
+void readEnvironment() {
 
-void closeGate() {
-  gateOpen = false;
-  digitalWrite(LED_GREEN, LOW);
-  digitalWrite(LED_RED, HIGH);
-  barrierServo.write(0);
+  // Doc cam bien lua moi vong loop de phat hien canh bao nhanh
+  // Nhieu module cam bien lua 4 chan kich hoat muc LOW
+  flameAlert = (digitalRead(FLAME_PIN) == LOW);
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("HE THONG SAN SANG");
-  lcd.setCursor(0, 1);
-  lcd.print("MOI QUET THE...");
-}
-
-void denyAccess() {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("THE KHONG HOP LE");
-  lcd.setCursor(0, 1);
-  lcd.print("TU CHOI TRUY CAP");
-
-  for (int i = 0; i < 3; i++) {
-    digitalWrite(LED_RED, LOW);
-    digitalWrite(BUZZER, HIGH);
-    delay(150);
-    digitalWrite(LED_RED, HIGH);
-    digitalWrite(BUZZER, LOW);
-    delay(150);
+  if (millis() - sensorTimer < SENSOR_INTERVAL) {
+    return;
   }
-  delay(1000);
-  closeGate();
+
+  sensorTimer = millis();
+
+  temperature = dht.readTemperature();
+  humidity = dht.readHumidity();
+
+  gasValue = analogRead(MQ2_PIN);
+
+  gasAlert = gasValue > GAS_THRESHOLD;
+
+  Serial.println("===== ENVIRONMENT =====");
+
+  Serial.print("Temperature: ");
+  Serial.println(temperature);
+
+  Serial.print("Humidity: ");
+  Serial.println(humidity);
+
+  Serial.print("Gas: ");
+  Serial.println(gasValue);
+
+  Serial.print("Flame alert: ");
+  Serial.println(flameAlert ? "YES" : "NO");
 }
 
-void handleEmergency(bool gas, bool flame) {
-  barrierServo.write(90);
-  gateOpen = true;
+// ==================================================
+// 23. READ ULTRASONIC
+// ==================================================
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("CANH BAO NGUY HIEM");
-  lcd.setCursor(0, 1);
-  if (gas && flame) lcd.print("CO LUA & KHI GAS!");
-  else if (flame) lcd.print("PHAT HIEN LUA!");
-  else lcd.print("RO RI KHI GAS!");
+void readUltrasonic() {
 
-  digitalWrite(LED_GREEN, LOW);
-  digitalWrite(LED_RED, HIGH);
-  digitalWrite(BUZZER, HIGH);
-  delay(200);
-  digitalWrite(LED_RED, LOW);
-  digitalWrite(BUZZER, LOW);
-  delay(200);
+  if (millis() - ultrasonicTimer < ULTRASONIC_INTERVAL) {
+    return;
+  }
+
+  ultrasonicTimer = millis();
+
+  entryDistance = readDistance(
+    ENTRY_TRIG,
+    ENTRY_ECHO
+  );
+
+  delay(30);
+
+  exitDistance = readDistance(
+    EXIT_TRIG,
+    EXIT_ECHO
+  );
+
+  static unsigned long distanceDebugTimer = 0;
+
+  if (millis() - distanceDebugTimer >= 1000) {
+
+    distanceDebugTimer = millis();
+
+    Serial.print("Entry distance: ");
+    Serial.print(entryDistance);
+
+    Serial.print(" cm | Exit distance: ");
+    Serial.print(exitDistance);
+
+    Serial.println(" cm");
+  }
+}
+
+// ==================================================
+// 24. ULTRASONIC FUNCTION
+// ==================================================
+
+float readDistance(
+  int trigPin,
+  int echoPin
+) {
+
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(trigPin, LOW);
+
+  long duration = pulseIn(
+    echoPin,
+    HIGH,
+    25000
+  );
+
+  if (duration == 0) {
+    return -1;
+  }
+
+  return duration * 0.0343 / 2;
+}
+
+// ==================================================
+// 25. BUZZER AND WARNING LED
+// ==================================================
+
+void updateWarning() {
+
+  bool warning = alarmDetected();
+
+  // Bao dong khi MQ2 vuot nguong hoac cam bien lua phat hien lua
+  // Khong can phat tieng bip xe tai day
+  // Buzzer xe duoc dieu khien rieng trong finishEntry/Exit
+
+  digitalWrite(
+    BUZZER_PIN,
+    warning ? HIGH : LOW
+  );
+
+  if (warning) {
+
+    digitalWrite(ENTRY_LED, HIGH);
+    digitalWrite(EXIT_LED, HIGH);
+
+  } else {
+
+    digitalWrite(
+      ENTRY_LED,
+      entryState.isOpen ? HIGH : LOW
+    );
+
+    digitalWrite(
+      EXIT_LED,
+      exitState.isOpen ? HIGH : LOW
+    );
+  }
+}
+
+// ==================================================
+// 26. OLED DISPLAY
+// ==================================================
+
+void updateOLED() {
+
+  if (!oledReady) {
+    return;
+  }
+
+  if (millis() - displayTimer < DISPLAY_INTERVAL) {
+return;
+  }
+
+  displayTimer = millis();
+
+  display.clearDisplay();
+
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+
+  display.println("SMART PARKING");
+  display.println("---------------------");
+
+  display.print("Temp: ");
+
+  if (isnan(temperature)) {
+    display.println("--");
+  } else {
+    display.print(temperature, 1);
+    display.println(" C");
+  }
+
+  display.print("Humidity: ");
+
+  if (isnan(humidity)) {
+    display.println("--");
+  } else {
+    display.print(humidity, 1);
+    display.println(" %");
+  }
+
+  display.print("Gas: ");
+  display.println(gasValue);
+
+  display.print("Cars: ");
+  display.print(occupiedCount);
+  display.print("/");
+  display.println(PARKING_CAPACITY);
+
+  display.print("Free: ");
+  display.println(PARKING_CAPACITY - occupiedCount);
+
+  if (flameAlert) {
+
+    display.println("WARNING: FLAME!");
+
+  } else if (gasAlert) {
+
+    display.println("WARNING: GAS!");
+
+  } else if (occupiedCount >= PARKING_CAPACITY) {
+
+    display.println("PARKING FULL");
+
+  } else {
+
+    display.println("SYSTEM NORMAL");
+  }
+
+  display.display();
+}
+
+// ==================================================
+// 27. MQTT TELEMETRY
+// ==================================================
+
+void publishTelemetry() {
+
+  char json[256];
+
+  float t = isnan(temperature) ? 0 : temperature;
+  float h = isnan(humidity) ? 0 : humidity;
+
+  snprintf(
+    json,
+    sizeof(json),
+    "{\"temperature\":%.1f,"
+    "\"humidity\":%.1f,"
+    "\"gas\":%d,"
+    "\"flame\":%s}",
+    t,
+    h,
+    gasValue,
+    flameAlert ? "true" : "false"
+  );
+
+  publishJSON(TOPIC_TELEMETRY, json);
+}
+
+// ==================================================
+// 28. MQTT PARKING STATUS
+// ==================================================
+
+void publishStatus() {
+
+  char json[256];
+
+  snprintf(
+    json,
+    sizeof(json),
+    "{\"capacity\":%d,"
+    "\"occupied\":%d,"
+    "\"available\":%d,"
+    "\"entry_gate\":\"%s\","
+    "\"exit_gate\":\"%s\"}",
+    PARKING_CAPACITY,
+    occupiedCount,
+    PARKING_CAPACITY - occupiedCount,
+    entryState.isOpen ? "OPEN" : "CLOSED",
+    exitState.isOpen ? "OPEN" : "CLOSED"
+  );
+
+  publishJSON(TOPIC_STATUS, json);
+}
+
+// ==================================================
+// 29. MQTT ALERT
+// ==================================================
+
+void publishAlert() {
+
+  static bool previousGas = false;
+  static bool previousFlame = false;
+
+  if (previousGas == gasAlert && previousFlame == flameAlert) {
+    return;
+  }
+
+  previousGas = gasAlert;
+  previousFlame = flameAlert;
+
+  char json[128];
+
+  snprintf(
+    json,
+    sizeof(json),
+    "{\"gas_alert\":%s,"
+    "\"flame_alert\":%s}",
+    gasAlert ? "true" : "false",
+    flameAlert ? "true" : "false"
+  );
+
+  publishJSON(TOPIC_ALERT, json);
+
+  publishEvent(
+    alarmDetected() ? "ENVIRONMENT_WARNING" :
+    "ENVIRONMENT_NORMAL",
+    ""
+  );
+}
+
+// ==================================================
+// 30. WIFI
+// ==================================================
+
+void connectWiFi() {
+
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  if (millis() - wifiTimer < 10000) {
+    return;
+  }
+
+  wifiTimer = millis();
+
+  Serial.println("Connecting WiFi...");
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.begin(
+WIFI_SSID,
+    WIFI_PASSWORD
+  );
+}
+
+// ==================================================
+// 31. MQTT CONNECTION
+// ==================================================
+
+void connectMQTT() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  if (mqtt.connected()) {
+    return;
+  }
+
+  if (millis() - mqttReconnectTimer < 5000) {
+    return;
+  }
+
+  mqttReconnectTimer = millis();
+
+  String clientId =
+    "SmartParking-" +
+    String((uint32_t)ESP.getEfuseMac(), HEX);
+
+  Serial.println("Connecting HiveMQ...");
+
+  if (mqtt.connect(clientId.c_str())) {
+
+    Serial.println("HIVEMQ CONNECTED!");
+
+    publishEvent(
+      "SMART_PARKING_ONLINE",
+      ""
+    );
+
+  } else {
+
+    Serial.print("MQTT ERROR: ");
+    Serial.println(mqtt.state());
+  }
+}
+
+// ==================================================
+// 32. MQTT UPDATE
+// ==================================================
+
+void updateMQTT() {
+
+  if (!mqtt.connected()) {
+    return;
+  }
+
+  if (millis() - mqttTimer < MQTT_INTERVAL) {
+    return;
+  }
+
+  mqttTimer = millis();
+
+  publishTelemetry();
+  publishStatus();
+  publishAlert();
+}
+
+// ==================================================
+// 33. SETUP
+// ==================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  Serial.println();
+  Serial.println("SMART PARKING START");
+
+  // GPIO
+  pinMode(MQ2_PIN, INPUT);
+  pinMode(FLAME_PIN, INPUT);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  pinMode(ENTRY_LED, OUTPUT);
+  pinMode(EXIT_LED, OUTPUT);
+
+  pinMode(ENTRY_TRIG, OUTPUT);
+  pinMode(ENTRY_ECHO, INPUT);
+
+  pinMode(EXIT_TRIG, OUTPUT);
+  pinMode(EXIT_ECHO, INPUT);
+
+  digitalWrite(BUZZER_PIN, LOW);
+
+  digitalWrite(ENTRY_LED, LOW);
+  digitalWrite(EXIT_LED, LOW);
+
+  digitalWrite(ENTRY_TRIG, LOW);
+  digitalWrite(EXIT_TRIG, LOW);
+
+  // ADC
+  analogReadResolution(12);
+
+  analogSetPinAttenuation(
+    MQ2_PIN,
+    ADC_11db
+  );
+
+  // DHT
+  dht.begin();
+
+  // OLED
+  Wire.begin(
+    OLED_SDA,
+    OLED_SCL
+  );
+
+  oledReady = display.begin(
+    SSD1306_SWITCHCAPVCC,
+    0x3C
+  );
+
+  if (oledReady) {
+
+    display.clearDisplay();
+
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+
+    display.setCursor(0, 0);
+
+    display.println("SMART PARKING");
+    display.println("INITIALIZING...");
+
+    display.display();
+  }
+
+  // RFID
+  SPI.begin(
+    RFID_SCK,
+    RFID_MISO,
+    RFID_MOSI,
+    RFID_SS
+  );
+
+  rfid.PCD_Init();
+
+  Serial.println("RFID READY");
+
+  // SERVO
+  entryServo.setPeriodHertz(50);
+  exitServo.setPeriodHertz(50);
+
+  entryServo.attach(
+    ENTRY_SERVO_PIN,
+    500,
+    2400
+  );
+
+  exitServo.attach(
+    EXIT_SERVO_PIN,
+    500,
+    2400
+  );
+
+  entryServo.write(BARRIER_CLOSED);
+  exitServo.write(BARRIER_CLOSED);
+
+  // STORAGE
+  preferences.begin(
+    "parking",
+    false
+  );
+
+  loadParkingData();
+
+  // MQTT
+  mqtt.setServer(
+    MQTT_SERVER,
+    MQTT_PORT
+  );
+
+  mqtt.setBufferSize(512);
+
+  // WIFI
+  WiFi.mode(WIFI_STA);
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
+
+  Serial.println("FLAME SENSOR READY - DO: GPIO12, MQ2 AO: GPIO34");
+
+  Serial.println("SMART PARKING READY");
+
+  Serial.println(
+"RFID: UID chua co trong bai = VAO; UID da co trong bai = RA"
+  );
+
+  Serial.println(
+    "Quet the doc lap voi cam bien sieu am."
+  );
+
+  Serial.println(
+    "BUZZER: Xe vao = 2 bip; Xe ra = 1 bip dai"
+  );
+}
+
+// ==================================================
+// 34. LOOP
+// ==================================================
+
+void loop() {
+
+  // WiFi
+  connectWiFi();
+
+  // MQTT
+  connectMQTT();
+
+  if (mqtt.connected()) {
+    mqtt.loop();
+  }
+
+  // Read sensors
+  readEnvironment();
+
+  readUltrasonic();
+
+  // RFID
+  readRFID();
+
+  // Gate control
+  updateGates();
+
+  // Warning
+  updateWarning();
+
+  // OLED
+  updateOLED();
+
+  // MQTT data
+  updateMQTT();
 }
