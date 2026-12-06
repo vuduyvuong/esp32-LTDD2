@@ -2,10 +2,8 @@
 // Thiết bị	GPIO ESP32
 // DHT11 DATA	4
 // MQ2 AO	34
-// Cảm biến lửa DO	12
+// Cảm biến lửa DO	15
 // Buzzer	13
-// LED cổng vào	16
-// LED cổng ra	17
 // HC-SR04 vào TRIG	25
 // HC-SR04 vào ECHO	33
 // HC-SR04 ra TRIG	32
@@ -41,7 +39,7 @@ const char* WIFI_SSID = "Smart_Parking";
 const char* WIFI_PASSWORD = "88888888";
 
 const char* MQTT_SERVER = "192.168.137.1";
-// const char* MQTT_SERVER = "192.16.32.102"; wf p302
+// const char* MQTT_SERVER = "192.168.32.102"; wf p302
 const int MQTT_PORT = 1883;
 
 // ==================================================
@@ -52,6 +50,7 @@ const char* TOPIC_TELEMETRY = "smartparking/telemetry";
 const char* TOPIC_STATUS = "smartparking/status";
 const char* TOPIC_EVENT = "smartparking/event";
 const char* TOPIC_ALERT = "smartparking/alert";
+const char* TOPIC_COMMAND = "smartparking/command";
 
 // ==================================================
 // 3. GPIO
@@ -61,13 +60,10 @@ const char* TOPIC_ALERT = "smartparking/alert";
 #define DHT_TYPE DHT11
 
 #define MQ2_PIN 34
-#define FLAME_PIN 12
+#define FLAME_PIN 15
 #define GAS_THRESHOLD 2000
 
 #define BUZZER_PIN 13
-
-#define ENTRY_LED 16
-#define EXIT_LED 17
 
 #define ENTRY_TRIG 25
 #define ENTRY_ECHO 33
@@ -101,6 +97,7 @@ const int BARRIER_OPEN = 90;
 
 const unsigned long PASSAGE_CLEAR_TIME = 1000;
 const unsigned long GATE_TIMEOUT = 30000;
+const unsigned long ALARM_CLEAR_DELAY = 2000;
 
 // ==================================================
 // 5. OBJECTS
@@ -150,7 +147,7 @@ int occupiedCount = 0;
 
 String validCards[] = {
   "F587C705",
-"6A9A4A01"
+  "6A9A4A01"
 };
 
 const int TOTAL_VALID_CARDS =
@@ -189,6 +186,9 @@ GateState entryState;
 GateState exitState;
 
 GateType currentGate = NO_GATE;
+bool emergencyOpen = false;
+bool manualEntryOpen = false;
+bool manualExitOpen = false;
 
 // ==================================================
 // 9. TIMERS
@@ -201,11 +201,21 @@ unsigned long displayTimer = 0;
 unsigned long wifiTimer = 0;
 unsigned long mqttReconnectTimer = 0;
 unsigned long rfidTimer = 0;
+unsigned long alarmClearTimer = 0;
 
 const unsigned long SENSOR_INTERVAL = 2000;
 const unsigned long ULTRASONIC_INTERVAL = 150;
 const unsigned long MQTT_INTERVAL = 2000;
 const unsigned long DISPLAY_INTERVAL = 500;
+
+// Forward declarations
+void publishStatus();
+void publishAlert();
+void publishEvent(String event, String uid);
+float readDistance(int trigPin, int echoPin);
+void closeEntryGate();
+void closeExitGate();
+void mqttCallback(char* topic, byte* payload, unsigned int length);
 
 // ==================================================
 // 10. HELPER
@@ -221,6 +231,15 @@ bool vehicleDetected(float distance) {
 
 bool alarmDetected() {
   return gasAlert || flameAlert;
+}
+
+void resetGateStateStruct(GateState& state) {
+  state.isOpen = false;
+  state.openedAt = 0;
+  state.clearSince = 0;
+  state.waitingForPassage = false;
+  state.hasSeenVehicle = false;
+  state.currentUID = "";
 }
 
 String getUID() {
@@ -316,7 +335,7 @@ bool isCardActive(String uid) {
 void saveParkingData() {
 
   preferences.putInt("occupied", occupiedCount);
-preferences.putInt("cardCount", activeCardCount);
+  preferences.putInt("cardCount", activeCardCount);
 
   for (int i = 0; i < 10; i++) {
 
@@ -467,7 +486,7 @@ void publishEvent(String event, String uid) {
 
 bool openEntryGate(String uid) {
 
-  if (entryState.isOpen || exitState.isOpen) {
+  if (emergencyOpen || manualEntryOpen || entryState.isOpen || exitState.isOpen) {
     return false;
   }
 
@@ -495,9 +514,7 @@ bool openEntryGate(String uid) {
   entryState.hasSeenVehicle = false;
 
   entryState.currentUID = uid;
-currentGate = ENTRY_GATE;
-
-  digitalWrite(ENTRY_LED, HIGH);
+  currentGate = ENTRY_GATE;
 
   Serial.println("MO BARIE VAO");
 
@@ -512,7 +529,7 @@ currentGate = ENTRY_GATE;
 
 bool openExitGate(String uid) {
 
-  if (entryState.isOpen || exitState.isOpen) {
+  if (emergencyOpen || manualExitOpen || entryState.isOpen || exitState.isOpen) {
     return false;
   }
 
@@ -543,8 +560,6 @@ bool openExitGate(String uid) {
 
   currentGate = EXIT_GATE;
 
-  digitalWrite(EXIT_LED, HIGH);
-
   Serial.println("MO BARIE RA");
 
   publishEvent("EXIT_GATE_OPEN", uid);
@@ -560,15 +575,9 @@ void closeEntryGate() {
 
   entryServo.write(BARRIER_CLOSED);
 
-  entryState.isOpen = false;
-  entryState.waitingForPassage = false;
-  entryState.hasSeenVehicle = false;
-  entryState.clearSince = 0;
-  entryState.currentUID = "";
+  resetGateStateStruct(entryState);
 
   currentGate = NO_GATE;
-
-  digitalWrite(ENTRY_LED, LOW);
 
   Serial.println("DONG BARIE VAO");
 }
@@ -577,17 +586,99 @@ void closeExitGate() {
 
   exitServo.write(BARRIER_CLOSED);
 
-  exitState.isOpen = false;
-  exitState.waitingForPassage = false;
-  exitState.hasSeenVehicle = false;
-  exitState.clearSince = 0;
-  exitState.currentUID = "";
+  resetGateStateStruct(exitState);
 
   currentGate = NO_GATE;
 
-  digitalWrite(EXIT_LED, LOW);
-
   Serial.println("DONG BARIE RA");
+}
+
+// ==================================================
+// 18B. REMOTE GATE CONTROL FROM APP (MQTT COMMAND)
+// ==================================================
+
+void handleGateCommand(bool targetEntry, bool targetExit, bool isOpenAction) {
+  if (isOpenAction) {
+    if (targetEntry) {
+      manualEntryOpen = true;
+      resetGateStateStruct(entryState);
+      entryServo.write(BARRIER_OPEN);
+      Serial.println("APP COMMAND: MO CONG VAO");
+    }
+    if (targetExit) {
+      manualExitOpen = true;
+      resetGateStateStruct(exitState);
+      exitServo.write(BARRIER_OPEN);
+      Serial.println("APP COMMAND: MO CONG RA");
+    }
+    currentGate = NO_GATE;
+
+    if (targetEntry && targetExit) {
+      publishEvent("MANUAL_BOTH_OPEN", "APP");
+    } else if (targetEntry) {
+      publishEvent("MANUAL_ENTRY_OPEN", "APP");
+    } else if (targetExit) {
+      publishEvent("MANUAL_EXIT_OPEN", "APP");
+    }
+    publishStatus();
+    return;
+  }
+
+  // Khong cho dong cua tu App neu dang co canh bao chay / khi gas
+  if (alarmDetected() || emergencyOpen) {
+    Serial.println("KHONG THE DONG CUA KHI DANG CANH BAO LUA/GAS!");
+    publishEvent("MANUAL_CLOSE_BLOCKED_ALERT", "APP");
+    publishStatus();
+    return;
+  }
+
+  if (targetEntry) {
+    manualEntryOpen = false;
+    closeEntryGate();
+    Serial.println("APP COMMAND: DONG CONG VAO");
+  }
+  if (targetExit) {
+    manualExitOpen = false;
+    closeExitGate();
+    Serial.println("APP COMMAND: DONG CONG RA");
+  }
+
+  if (targetEntry && targetExit) {
+    publishEvent("MANUAL_BOTH_CLOSE", "APP");
+  } else if (targetEntry) {
+    publishEvent("MANUAL_ENTRY_CLOSE", "APP");
+  } else if (targetExit) {
+    publishEvent("MANUAL_EXIT_CLOSE", "APP");
+  }
+  publishStatus();
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  if (String(topic) != TOPIC_COMMAND) {
+    return;
+  }
+
+  String msg = "";
+  msg.reserve(length + 1);
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)payload[i];
+  }
+
+  Serial.print("[MQTT CMD] ");
+  Serial.println(msg);
+
+  msg.toLowerCase();
+
+  bool targetEntry = (msg.indexOf("\"entry\"") >= 0 || msg.indexOf("\"both\"") >= 0);
+  bool targetExit = (msg.indexOf("\"exit\"") >= 0 || msg.indexOf("\"both\"") >= 0);
+  bool isOpenAction = (msg.indexOf("\"open\"") >= 0);
+  bool isCloseAction = (msg.indexOf("\"close\"") >= 0);
+
+  if ((!targetEntry && !targetExit) || (isOpenAction == isCloseAction)) {
+    return;
+  }
+
+  handleGateCommand(targetEntry, targetExit, isOpenAction);
 }
 
 // ==================================================
@@ -648,15 +739,20 @@ void finishExitPassage() {
 
 void updateGates() {
 
+  // Khi dang mo cua khan cap (lua/gas), khong chay timeout dong barie
+  if (emergencyOpen) {
+    return;
+  }
+
   unsigned long now = millis();
 
   // ENTRY GATE
-  if (entryState.isOpen) {
+  if (entryState.isOpen && !manualEntryOpen) {
 
     bool detected = vehicleDetected(entryDistance);
 
     if (detected) {
-if (!entryState.hasSeenVehicle) {
+      if (!entryState.hasSeenVehicle) {
         Serial.println("CONG VAO: DA PHAT HIEN XE");
       }
 
@@ -694,7 +790,7 @@ if (!entryState.hasSeenVehicle) {
   }
 
   // EXIT GATE
-  if (exitState.isOpen) {
+  if (exitState.isOpen && !manualExitOpen) {
 
     bool detected = vehicleDetected(exitDistance);
 
@@ -744,7 +840,7 @@ if (!entryState.hasSeenVehicle) {
 
 void readRFID() {
 
-  if (entryState.isOpen || exitState.isOpen) {
+  if (emergencyOpen || entryState.isOpen || exitState.isOpen) {
     return;
   }
 
@@ -782,6 +878,11 @@ void readRFID() {
 
     Serial.println("XAC DINH: XE VAO BAI");
 
+    if (manualEntryOpen) {
+      Serial.println("CONG VAO DANG MO THU CONG TU APP");
+      return;
+    }
+
     if (occupiedCount >= PARKING_CAPACITY) {
 
       Serial.println("BAI XE DA DAY - TU CHOI VAO");
@@ -793,9 +894,9 @@ void readRFID() {
 
     if (alarmDetected()) {
 
-      Serial.println("CANH BAO MOI TRUONG - KHONG MO BARIE");
+      Serial.println("CANH BAO MOI TRUONG - CA 2 CUA DANG MO KHAN CAP");
 
-      publishEvent("ENTRY_DENIED_ENVIRONMENT_ALERT", uid);
+      publishEvent("ENTRY_DENIED_GAS_ALERT", uid);
 
       return;
     }
@@ -808,19 +909,24 @@ void readRFID() {
 
     Serial.println("XAC DINH: XE RA KHOI BAI");
 
+    if (manualExitOpen) {
+      Serial.println("CONG RA DANG MO THU CONG TU APP");
+      return;
+    }
+
     if (occupiedCount <= 0) {
 
       Serial.println("BAI XE DANG TRONG");
-publishEvent("EXIT_DENIED_EMPTY", uid);
+      publishEvent("EXIT_DENIED_EMPTY", uid);
 
       return;
     }
 
     if (alarmDetected()) {
 
-      Serial.println("CANH BAO MOI TRUONG - KHONG MO BARIE");
+      Serial.println("CANH BAO MOI TRUONG - CA 2 CUA DANG MO KHAN CAP");
 
-      publishEvent("EXIT_DENIED_ENVIRONMENT_ALERT", uid);
+      publishEvent("EXIT_DENIED_GAS_ALERT", uid);
 
       return;
     }
@@ -938,16 +1044,12 @@ float readDistance(
 }
 
 // ==================================================
-// 25. BUZZER AND WARNING LED
+// 25. BUZZER & EMERGENCY GATES
 // ==================================================
 
 void updateWarning() {
 
   bool warning = alarmDetected();
-
-  // Bao dong khi MQ2 vuot nguong hoac cam bien lua phat hien lua
-  // Khong can phat tieng bip xe tai day
-  // Buzzer xe duoc dieu khien rieng trong finishEntry/Exit
 
   digitalWrite(
     BUZZER_PIN,
@@ -955,21 +1057,49 @@ void updateWarning() {
   );
 
   if (warning) {
+    alarmClearTimer = 0;
 
-    digitalWrite(ENTRY_LED, HIGH);
-    digitalWrite(EXIT_LED, HIGH);
+    if (!emergencyOpen) {
+      emergencyOpen = true;
+      manualEntryOpen = false;
+      manualExitOpen = false;
 
-  } else {
+      // Xoa trang thai cho RFID neu truoc do co cong dang mo
+      resetGateStateStruct(entryState);
+      resetGateStateStruct(exitState);
+      currentGate = NO_GATE;
 
-    digitalWrite(
-      ENTRY_LED,
-      entryState.isOpen ? HIGH : LOW
-    );
+      entryServo.write(BARRIER_OPEN);
+      exitServo.write(BARRIER_OPEN);
 
-    digitalWrite(
-      EXIT_LED,
-      exitState.isOpen ? HIGH : LOW
-    );
+      Serial.println("CANH BAO LUA/GAS: TU DONG MO CA 2 CUA!");
+
+      publishAlert();
+      publishStatus();
+    }
+    return;
+  }
+
+  // Khi het lua va khi gas: cho on dinh ALARM_CLEAR_DELAY (2s) roi moi dong ca 2 cua
+  if (emergencyOpen) {
+    if (alarmClearTimer == 0) {
+      alarmClearTimer = millis();
+    }
+
+    if (millis() - alarmClearTimer >= ALARM_CLEAR_DELAY) {
+      emergencyOpen = false;
+      manualEntryOpen = false;
+      manualExitOpen = false;
+      alarmClearTimer = 0;
+
+      closeEntryGate();
+      closeExitGate();
+
+      Serial.println("MOI TRUONG AN TOAN: DONG CA 2 CUA!");
+
+      publishAlert();
+      publishStatus();
+    }
   }
 }
 
@@ -984,7 +1114,7 @@ void updateOLED() {
   }
 
   if (millis() - displayTimer < DISPLAY_INTERVAL) {
-return;
+    return;
   }
 
   displayTimer = millis();
@@ -1030,11 +1160,11 @@ return;
 
   if (flameAlert) {
 
-    display.println("WARNING: FLAME!");
+    display.println("FLAME! 2 GATES OPEN");
 
   } else if (gasAlert) {
 
-    display.println("WARNING: GAS!");
+    display.println("GAS! 2 GATES OPEN");
 
   } else if (occupiedCount >= PARKING_CAPACITY) {
 
@@ -1094,8 +1224,8 @@ void publishStatus() {
     PARKING_CAPACITY,
     occupiedCount,
     PARKING_CAPACITY - occupiedCount,
-    entryState.isOpen ? "OPEN" : "CLOSED",
-    exitState.isOpen ? "OPEN" : "CLOSED"
+    (entryState.isOpen || manualEntryOpen || emergencyOpen) ? "OPEN" : "CLOSED",
+    (exitState.isOpen || manualExitOpen || emergencyOpen) ? "OPEN" : "CLOSED"
   );
 
   publishJSON(TOPIC_STATUS, json);
@@ -1158,7 +1288,7 @@ void connectWiFi() {
   WiFi.mode(WIFI_STA);
 
   WiFi.begin(
-WIFI_SSID,
+    WIFI_SSID,
     WIFI_PASSWORD
   );
 }
@@ -1192,6 +1322,10 @@ void connectMQTT() {
   if (mqtt.connect(clientId.c_str())) {
 
     Serial.println("HIVEMQ CONNECTED!");
+
+    mqtt.subscribe(TOPIC_COMMAND);
+    Serial.print("Subscribed: ");
+    Serial.println(TOPIC_COMMAND);
 
     publishEvent(
       "SMART_PARKING_ONLINE",
@@ -1243,9 +1377,6 @@ void setup() {
 
   pinMode(BUZZER_PIN, OUTPUT);
 
-  pinMode(ENTRY_LED, OUTPUT);
-  pinMode(EXIT_LED, OUTPUT);
-
   pinMode(ENTRY_TRIG, OUTPUT);
   pinMode(ENTRY_ECHO, INPUT);
 
@@ -1253,9 +1384,6 @@ void setup() {
   pinMode(EXIT_ECHO, INPUT);
 
   digitalWrite(BUZZER_PIN, LOW);
-
-  digitalWrite(ENTRY_LED, LOW);
-  digitalWrite(EXIT_LED, LOW);
 
   digitalWrite(ENTRY_TRIG, LOW);
   digitalWrite(EXIT_TRIG, LOW);
@@ -1343,6 +1471,7 @@ void setup() {
   );
 
   mqtt.setBufferSize(512);
+  mqtt.setCallback(mqttCallback);
 
   // WIFI
   WiFi.mode(WIFI_STA);
@@ -1352,12 +1481,12 @@ void setup() {
     WIFI_PASSWORD
   );
 
-  Serial.println("FLAME SENSOR READY - DO: GPIO12, MQ2 AO: GPIO34");
+  Serial.println("FLAME SENSOR READY - DO: GPIO15, MQ2 AO: GPIO34");
 
   Serial.println("SMART PARKING READY");
 
   Serial.println(
-"RFID: UID chua co trong bai = VAO; UID da co trong bai = RA"
+    "RFID: UID chua co trong bai = VAO; UID da co trong bai = RA"
   );
 
   Serial.println(
@@ -1396,7 +1525,7 @@ void loop() {
   // Gate control
   updateGates();
 
-  // Warning
+  // Warning & Emergency Gates
   updateWarning();
 
   // OLED
